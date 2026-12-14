@@ -23,8 +23,10 @@ from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
     ChatPermissions,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
     ReactionTypeEmoji,
 )
@@ -56,6 +58,13 @@ HOME = [btn("🏠 Меню", "m:main")]
 
 
 async def safe_edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
+    if cb.message.photo:
+        await cb.message.answer(text, parse_mode="HTML", reply_markup=kb)
+        try:
+            await cb.message.delete()
+        except TelegramBadRequest:
+            pass
+        return
     try:
         await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     except TelegramBadRequest as e:
@@ -484,7 +493,7 @@ KNOWN_COMMANDS = {
     "start", "xo", "croc", "top", "server", "online", "profile", "ping",
     "mute", "unmute", "ban", "unban", "kick", "giveprefix", "removeprefix",
     "monitoringon", "monitoringoff", "mimicon", "mimicoff",
-    "addadmin", "deladmin", "admins",
+    "addadmin", "deladmin", "admins", "rules",
 }
 ALIASES = {
     "menu": "start", "games": "start", "help": "start",
@@ -674,6 +683,8 @@ class GateMiddleware(BaseMiddleware):
                 cmd = CB_TO_CMD.get(event.data) or (
                     "online" if event.data.startswith("o:") else None
                 )
+                if event.data.startswith("rl:"):
+                    cmd = "rules"
             if cmd and is_disabled(chat.id, cmd):
                 if isinstance(event, Message):
                     await event.reply("🚫 Эта команда отключена в этом чате.")
@@ -1050,6 +1061,84 @@ async def cmd_admins(message: Message):
     await message.reply("🛡 <b>Админы бота</b>\n\n" + "\n".join(lines), parse_mode="HTML")
 
 
+# ---------------------------------------------------------------- ПРАВИЛА СЕРВЕРА
+# Текст правил нарисован на картинках (make_rules_images.py), по https://anmine.su/rules
+RULES_URL = "https://anmine.su/rules"
+RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules_img")
+RULES = {
+    "chat": "💬 Чат",
+    "acc": "👤 Аккаунт",
+    "donate": "💎 Донатеры",
+    "game": "⚔️ Игра",
+    "info": "ℹ️ Важно",
+}
+
+
+def rules_pages(key: str) -> int:
+    n = 0
+    while os.path.exists(os.path.join(RULES_DIR, f"{key}_{n + 1}.png")):
+        n += 1
+    return n
+
+
+def rules_view(key: str, page: int, private: bool):
+    total = rules_pages(key)
+    page = max(1, min(page, total))
+    rows = []
+    if total > 1:
+        nav = []
+        if page > 1:
+            nav.append(btn("⬅️ Назад", f"rl:{key}:{page - 1}"))
+        if page < total:
+            nav.append(btn("Дальше ➡️", f"rl:{key}:{page + 1}"))
+        rows.append(nav)
+    buttons = [
+        btn(f"• {name} •" if k == key else name, f"rl:{k}:1")
+        for k, name in RULES.items()
+    ]
+    rows += [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    rows.append([InlineKeyboardButton(text="🌐 Правила на сайте", url=RULES_URL)])
+    if not private:
+        rows.append(HOME)
+    photo = FSInputFile(os.path.join(RULES_DIR, f"{key}_{page}.png"))
+    caption = f"📜 <b>Правила AnMine</b> · {RULES[key]}"
+    return photo, caption, markup(rows)
+
+
+async def send_rules(target: Message, key: str = "chat", page: int = 1):
+    if not rules_pages(key):
+        await target.answer(f"❌ Нет картинок правил. Полный список: {RULES_URL}")
+        return
+    photo, caption, kb = rules_view(key, page, target.chat.type == "private")
+    await target.answer_photo(photo, caption=caption, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.message(Command("rules"))
+async def cmd_rules(message: Message):
+    await send_rules(message)
+
+
+@dp.callback_query(F.data.startswith("rl:"))
+async def cb_rules(cb: CallbackQuery):
+    parts = cb.data.split(":")
+    key = parts[1] if parts[1] in RULES else "chat"
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
+    if not cb.message.photo or not rules_pages(key):
+        # из главного меню (текстовое сообщение) шлём новую картинку
+        await send_rules(cb.message, key, page)
+    else:
+        photo, caption, kb = rules_view(key, page, cb.message.chat.type == "private")
+        try:
+            await cb.message.edit_media(
+                InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML"),
+                reply_markup=kb,
+            )
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e):
+                raise
+    await cb.answer()
+
+
 # ---------------------------------------------------------------- ЛИЧКА
 @dp.message(F.chat.type == "private")
 async def private_any(message: Message):
@@ -1076,7 +1165,8 @@ HELP_TEXT = (
     "/croc — крокодил, /top — счёт\n\n"
     "🖥 <b>Сервер</b>\n"
     "/server — статус anmine.ru\n"
-    "/online — онлайн, /online 1 — ники\n\n"
+    "/online — онлайн, /online 1 — ники\n"
+    "/rules — правила сервера\n\n"
     "👤 /profile — профиль и префикс\n"
     "🏓 /ping — скорость ответа бота\n\n"
     "🛡 <b>Для админов</b>\n"
@@ -1094,7 +1184,7 @@ HELP_TEXT = (
 MAIN_ROWS = [
     [btn("🎮 Игры", "m:games"), btn("🖥 Сервер", "m:server")],
     [btn("👤 Профиль", "m:profile"), btn("⚙️ Настройки", "m:settings")],
-    [btn("❓ Команды", "m:help")],
+    [btn("📜 Правила", "rl:chat:1"), btn("❓ Команды", "m:help")],
 ]
 
 
@@ -1972,6 +2062,7 @@ async def setup_commands(bot: Bot):
     """Список команд, который Telegram показывает при вводе «/»."""
     common = [
         BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="rules", description="Правила сервера"),
         BotCommand(command="xo", description="Крестики-нолики"),
         BotCommand(command="croc", description="Крокодил"),
         BotCommand(command="top", description="Топ крокодила"),
@@ -2018,7 +2109,10 @@ async def setup_commands(bot: Bot):
     try:
         await bot.set_my_commands(common, scope=BotCommandScopeAllGroupChats())
         await bot.set_my_commands(admin, scope=BotCommandScopeAllChatAdministrators())
-        await bot.set_my_commands([BotCommand(command="start", description="О боте")])
+        await bot.set_my_commands([
+            BotCommand(command="start", description="О боте"),
+            BotCommand(command="rules", description="Правила сервера"),
+        ])
         for oid in OWNER_IDS:
             try:
                 await bot.set_my_commands(owner, scope=BotCommandScopeChat(chat_id=oid))
